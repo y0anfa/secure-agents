@@ -5,10 +5,11 @@ anything interesting. Every policy decision, approval, tool call and result
 lands here, including the ones that were denied.
 
 :class:`JsonlAudit` hash-chains its entries: each record carries the SHA-256 of
-the previous one, so a deleted or edited line is detectable with
-:func:`verify_chain`. That is tamper *evidence*, not tamper proofing; anyone
-who can rewrite the file can recompute the chain. Ship the file somewhere the
-agent's own credentials cannot reach if that matters to you.
+the previous one, so an edited line or an interior deletion is detectable with
+:func:`verify_chain`. Store :attr:`JsonlAudit.head` externally and pass it as
+``expected_head`` to detect suffix truncation. That is tamper *evidence*, not
+tamper proofing; anyone who can rewrite the file and the external head can
+recompute the chain. Ship both somewhere the agent's credentials cannot reach.
 """
 
 from __future__ import annotations
@@ -45,6 +46,21 @@ class Event:
 
     def to_dict(self) -> dict[str, Any]:
         return {"ts": round(self.ts, 6), "type": self.type, **self.data}
+
+
+def protect_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Replace argument values with type, size and digest metadata."""
+    protected: dict[str, Any] = {}
+    for name, value in args.items():
+        payload = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), default=_fallback
+        ).encode("utf-8")
+        protected[name] = {
+            "type": type(value).__name__,
+            "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+    return protected
 
 
 class AuditLog(Protocol):
@@ -94,6 +110,11 @@ class JsonlAudit:
         self._lock = threading.Lock()
         self._prev = self._last_hash()
 
+    @property
+    def head(self) -> str:
+        """The latest hash to store outside the log for truncation detection."""
+        return self._prev
+
     def _last_hash(self) -> str:
         if not self.path.exists():
             return "genesis"
@@ -134,15 +155,21 @@ def _fallback(value: Any) -> str:
     return repr(value)
 
 
-def verify_chain(path: str | os.PathLike[str]) -> tuple[bool, int | None]:
-    """Check a JSONL audit file's hash chain.
+def verify_chain(
+    path: str | os.PathLike[str], *, expected_head: str | None = None
+) -> tuple[bool, int | None]:
+    """Check a JSONL audit file's hash chain and optional externally held head.
 
     Returns ``(True, None)`` if intact, or ``(False, line_number)`` pointing at
-    the first record that does not follow from its predecessor.
+    the first bad record. A head mismatch returns the line after the current
+    end of the file. Without ``expected_head``, suffix truncation is not
+    detectable from the file alone.
     """
     prev = "genesis"
+    last_line = 0
     with Path(path).open("r", encoding="utf-8") as handle:
         for number, line in enumerate(handle, start=1):
+            last_line = number
             line = line.strip()
             if not line:
                 continue
@@ -153,4 +180,6 @@ def verify_chain(path: str | os.PathLike[str]) -> tuple[bool, int | None]:
             if record.get("prev") != prev or record.get("hash") != _digest(record):
                 return False, number
             prev = record["hash"]
+    if expected_head is not None and prev != expected_head:
+        return False, last_line + 1
     return True, None

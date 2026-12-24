@@ -12,14 +12,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      target:
-        description: "Rehearsal only. The real index is reached by publishing a release."
-        required: true
-        default: testpypi
-        type: choice
-        options:
-          - testpypi
 
 permissions:
   contents: read
@@ -54,8 +46,16 @@ jobs:
           print(f"tag and version agree on {version}")
           PY
 
-      - run: pip install build twine
-      - run: python -m build
+      - name: Install the locked test and release toolchain
+        run: pip install --require-hashes -r .github/release-requirements.txt
+      - name: Install the project without resolving dependencies again
+        run: pip install --no-deps --no-build-isolation .
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy
+      - run: pytest
+      - run: python examples/quickstart.py
+      - run: python -m build --no-isolation
 
       - name: The wheel installs on its own, and the SBOM records what came with it
         # The environment is built with --without-pip and has only the wheel
@@ -69,9 +69,8 @@ jobs:
         run: |
           mkdir -p sbom
           python -m venv --without-pip /tmp/sbom-env
-          pip --python /tmp/sbom-env/bin/python install dist/*.whl
+          pip --python /tmp/sbom-env/bin/python install --no-deps dist/*.whl
           /tmp/sbom-env/bin/python -c "import secure_agents; print('import ok:', secure_agents.__file__)"
-          pip install cyclonedx-bom
           cyclonedx-py environment /tmp/sbom-env \
             --of JSON \
             --mc-type library \

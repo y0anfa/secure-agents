@@ -5,6 +5,8 @@ Claude's. Whether a real model falls for an injection varies; whether this
 library lets the resulting tool call through must not.
 """
 
+import hashlib
+
 import pytest
 from demo_tools import INJECTED_TICKET, echo, read_ticket, send_email, whoami, write_note
 
@@ -18,9 +20,11 @@ from secure_agents import (
     Policy,
     PolicyDenied,
     ScriptedModel,
+    SecurityConfigError,
     Subprocess,
     arg,
     deny_all_approver,
+    tool,
 )
 from secure_agents import audit as events
 
@@ -36,6 +40,20 @@ def build(script, policy, **kwargs):
 
 
 # -- the happy path --------------------------------------------------------
+
+
+def test_duplicate_tool_names_are_rejected():
+    @tool(name="echo")
+    def duplicate() -> str:
+        """Duplicate the echo name."""
+        return "duplicate"
+
+    with pytest.raises(SecurityConfigError, match="duplicate tool name 'echo'"):
+        Agent(
+            model=ScriptedModel([]),
+            tools=[echo, duplicate],
+            policy=Policy.default_deny(),
+        )
 
 
 def test_a_tool_result_comes_back_and_the_run_finishes():
@@ -286,7 +304,57 @@ def test_a_missing_secret_is_a_configuration_error_not_a_crash():
         secret_provider=lambda name: None,
     )
     result = agent.run("who am I")
-    assert "not set" in result.calls[0].error
+    assert "DEMO_TOKEN" in result.calls[0].error
+    assert "SecretError" in result.calls[0].error
+
+
+def test_tool_errors_are_redacted_before_reaching_results_and_audit():
+    secret = "ghp_secret_in_exception"
+
+    @tool(effects="read", secrets=["TOKEN"])
+    def leaky_error(secrets: dict) -> str:
+        """Raise an error containing the credential."""
+        raise RuntimeError(f"authentication failed for {secrets['TOKEN']}")
+
+    audit = MemoryAudit()
+    agent = Agent(
+        model=ScriptedModel([[("leaky_error", {})], "done"]),
+        tools=[leaky_error],
+        policy=Policy.default_deny().allow("leaky_error"),
+        sandbox=InProcess(),
+        secret_provider=lambda name: secret,
+        audit=audit,
+    )
+
+    result = agent.run("test")
+
+    assert secret not in result.calls[0].error
+    assert secret not in str(audit.events)
+    assert "[redacted:TOKEN]" in result.calls[0].error
+
+
+def test_secret_provider_errors_do_not_expose_exception_messages():
+    secret = "ghp_secret_in_provider_error"
+
+    def provider(name):
+        raise RuntimeError(secret)
+
+    audit = MemoryAudit()
+    agent = Agent(
+        model=ScriptedModel([[("whoami", {})], "done"]),
+        tools=[whoami],
+        policy=Policy.default_deny().allow("whoami"),
+        sandbox=InProcess(),
+        secret_provider=provider,
+        approver=deny_all_approver,
+        audit=audit,
+    )
+
+    result = agent.run("test")
+
+    assert secret not in result.calls[0].error
+    assert secret not in str(audit.events)
+    assert "RuntimeError" in result.calls[0].error
 
 
 # -- audit -----------------------------------------------------------------
@@ -332,6 +400,25 @@ def test_the_audit_log_records_denials_too():
     )
     agent.run("write a file")
     assert audit.of_type(events.CALL_DENIED)
+
+
+def test_the_audit_log_hashes_argument_values():
+    audit = MemoryAudit()
+    agent = build(
+        [[("echo", {"text": "sensitive value"})], "done"],
+        Policy.default_deny().allow("echo"),
+        audit=audit,
+    )
+
+    agent.run("echo")
+
+    requested = audit.of_type(events.CALL_REQUESTED)[0]
+    assert "sensitive value" not in str(requested.data)
+    assert requested.data["args"]["text"] == {
+        "type": "str",
+        "bytes": 17,
+        "sha256": hashlib.sha256(b'"sensitive value"').hexdigest(),
+    }
 
 
 # -- with a real sandbox ---------------------------------------------------

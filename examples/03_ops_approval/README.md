@@ -34,11 +34,13 @@ default nobody chose.
   after deleting the approval records, intact: False (bad line: 14)
 ```
 
-`JsonlAudit` hash-chains its records, so removing the evidence that a human
-approved a termination is detectable. This is tamper *evidence*, not tamper
-proofing: anyone who can rewrite the file can recompute the chain. The
-property only holds if the log lands somewhere the agent's own credentials
-cannot reach.
+`JsonlAudit` hash-chains its records, so removing the interior evidence that
+a human approved a termination is detectable. Store `JsonlAudit.head`
+externally and pass it as `expected_head` to detect suffix truncation too.
+This is tamper *evidence*, not tamper proofing: anyone who can rewrite the
+file and its external head can recompute the chain. The property only holds
+if both land somewhere the agent's own credentials cannot reach. Argument
+values are stored as hashes and metadata, not raw values.
 
 The events are stable strings (`policy.decision`, `approval.resolved`,
 `call.completed`), so the file drops into a SIEM without a parser written

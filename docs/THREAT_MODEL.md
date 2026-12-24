@@ -1,7 +1,7 @@
 # secure-agents: Threat Model and Security Posture
 
 **Version** 0.1 (proposed) · **Date** 2026-09-18 · **Owner** Yoan
-**Status** Draft for review. Sections marked *Open* are decisions, not gaps to be silently filled.
+**Status** Draft target architecture for review. Section 0 records what 0.1.0 actually implements; sections marked *Open* are decisions, not gaps to be silently filled.
 
 ---
 
@@ -24,9 +24,27 @@ This is not a list of worries. It is the gate every API decision in secure-agent
 
 A control that only works when the model cooperates is never **Defended**. At best it is **Bounded**.
 
+### Current implementation status
+
+This is a draft **target** threat model. The positions below describe the intended architecture, not a blanket claim that every mechanism ships in 0.1.0. Current status is explicit here:
+
+| Mechanism | 0.1.0 status | Evidence or limit |
+|---|---|---|
+| Default-deny policy, argument validation and provenance | **Implemented** | `tests/test_policy.py`, `tests/test_agent.py`, `tests/test_adversarial.py` |
+| Construction-time trifecta check and duplicate-name rejection | **Implemented** | `tests/test_trifecta.py`, `tests/test_agent.py`; namespaces and digest pinning remain proposed |
+| Subprocess resource limits and minimal environment | **Implemented, platform-dependent** | `tests/test_sandbox.py`; unenforced limits are reported |
+| Egress allowlist, public-IP checks, IP/port pinning and redirect checks | **Implemented as advisory socket guard** | `tests/test_sandbox.py`; raw syscalls, `ctypes`, `connect_ex` and UDP can bypass it |
+| Secret handles and known-value redaction | **Implemented, best effort** | Resolution occurs in the trusted parent before `sandbox.execute`, not inside the child; undeclared/encoded secrets can leak |
+| Hash-chained audit and external-head verification | **Implemented** | Interior edits/deletions are detected; suffix truncation requires `expected_head`; storage and anchoring are delegated |
+| Per-result 256 KiB cap | **Implemented** | UTF-8, after serialization, per call; it is not an aggregate context-size guarantee |
+| Step/call budgets and cooperative deadline | **Implemented** | Hard token/spend budgets, idempotency keys and interruptible model calls remain proposed |
+| Adversarial regression corpus | **Partial** | `tests/test_adversarial.py`; no separate red-team command or large external corpus |
+| SBOM and build-provenance workflow | **Implemented in CI** | Release artifacts still depend on the publisher configuring Trusted Publishing |
+| Digest pinning, persistent memory, multi-agent delegation, container/VM backends and OpenTelemetry | **Proposed** | No current implementation claim |
+
 ### Normative language
 
-MUST / MUST NOT are binding on the implementation. SHOULD signals a default that may be overridden by the deployer with an explicit, auditable opt-out. MAY is genuinely optional.
+MUST / MUST NOT are binding on the target implementation. SHOULD signals a default that may be overridden by the deployer with an explicit, auditable opt-out. MAY is genuinely optional.
 
 ---
 
@@ -83,7 +101,7 @@ Three properties of this shape are load-bearing and are themselves design decisi
 2. **The agent loop is a library, not a service.** There is no secure-agents daemon, control plane, or hosted component. The trust boundary at the top of the diagram is the deployer's process.
 3. **Tools are declared, never discovered into authority.** A tool becoming visible to the model is a separate act from a tool becoming callable.
 
-*Open (for the API thread): whether the loop is single-threaded and synchronous by default. Async concurrency across tool calls creates TOCTOU windows in policy evaluation and makes the audit order non-obvious. Recommendation: sequential by default, concurrency opt-in per tool group.*
+*Resolved: the current loop is single-threaded, synchronous and sequential. Async concurrency across tool calls would create TOCTOU windows in policy evaluation and make audit order non-obvious; it remains opt-in design work, not an implemented feature.*
 
 ### 2.2 In scope
 
@@ -154,7 +172,7 @@ These hold in every build. A change that breaks one is a breaking security chang
 
 - **INV-3 — Provenance is carried and is monotone.** Every context element carries a provenance label. Model output produced in a context containing any `Untrusted` element is itself `Untrusted`. Taint never decreases automatically; it is cleared only by an explicit, logged, non-model act.
 
-- **INV-4 — Secrets never enter the context window.** The agent holds credential *handles*. Values are resolved at the transport call site inside the tool, after the policy decision. A secret value appearing in a prompt, a tool argument, a model response, a serialised checkpoint, or a log line is a bug of the highest severity.
+- **INV-4 — Secrets never enter the context window.** The agent holds credential *handles*. In the current implementation, values are resolved by the trusted agent parent after policy and approval, immediately before `sandbox.execute`, and passed out-of-band. Resolution inside an isolated child remains a target for backends that can support it. A secret value appearing in a prompt, a tool argument, a model response, a serialised checkpoint, or a log line is a bug of the highest severity.
 
 - **INV-5 — Egress is default-deny.** A tool reaches only the hosts it declared. Link-local, loopback, and private ranges are denied unless named explicitly.
 
@@ -265,7 +283,7 @@ There is no known method of reliably distinguishing instructions from data in a 
 | ID | Threat | Position |
 |---|---|---|
 | T-SE-1 | Secret placed in a prompt or system prompt | **Defended** (type-level; a `Secret` has no path into context) |
-| T-SE-2 | Secret appears in a tool argument the model produced | **Defended** (secrets resolve inside the tool, after policy; the model never sees or names a value) |
+| T-SE-2 | Secret appears in a tool argument the model produced | **Defended** (the trusted parent resolves secrets after policy and passes them out-of-band; the model never sees or names a value) |
 | T-SE-3 | Secret written to logs, traces, or spans | **Defended** (redacting `__repr__`/`Display`, no `Serialize`) plus **Bounded** (sink-side redaction as defence in depth) |
 | T-SE-4 | Secret in an exception message or stack trace | **Defended** (same type property; error paths carry handles) |
 | T-SE-5 | Secret persisted in a checkpoint or memory snapshot | **Defended** (non-serialisable by construction) |
@@ -488,7 +506,7 @@ It maps to ISO 27001, ISO 42001, NIST AI RMF, MITRE, OWASP, and CSA AICM, so one
 | Action guardrails | §7.2, §7.5, INV-1, INV-8 | Strong. Policy engine and egress allowlists. |
 | Memory protection | §7.6 | Strong. Provenance-on-memory is a concrete implementation of it. |
 | Instruction integrity | §7.1, INV-3, §7.2 digest pinning | Partial by design. We do not attempt to keep injected instructions out; we make instruction provenance explicit and bound what instructions can cause. **Worth flagging: if ATC reads "instruction integrity" as preventing injection, we do not meet it and will say so rather than claim it.** |
-| Adversarial testing | *Not yet covered here* | **Gap.** Belongs in the API and launch threads: an injection corpus in CI, a red-team harness, and a documented "here is how to attack your own agent" example. Add as §12 work. |
+| Adversarial testing | `tests/test_adversarial.py` and the executable examples | **Partial.** A regression corpus runs in CI; a larger external corpus and a red-team command remain open. |
 | Runtime instrumentation | §7.9 | Strong. |
 
 ### 11.4 Where ATC does not reach, and we still need an answer
@@ -508,16 +526,16 @@ OWASP LLM Top 10 and its Agentic Security Initiative; MITRE ATLAS for adversary 
 
 ---
 
-## 12. Open decisions
+## 12. Open and resolved decisions
 
-These need Yoan's call, or the API thread's, before v0.1 of the SDK is designed.
+Status is recorded here so old recommendations do not read as current gaps.
 
-1. **Language and runtime.** Python first, or Rust core with bindings? The isolation and secret-type guarantees in §7.3 and §7.4 are meaningfully stronger with a typed core, and meaningfully worse for adoption. Recommendation: Python first, design the secret and capability types so a Rust core is a later swap rather than a rewrite.
-2. **Sequential vs concurrent tool execution by default.** §2.1. Recommendation: sequential.
-3. **`plan_then_execute` as a construct or an example.** §7.1. Recommendation: example first.
-4. **Adversarial testing surface.** §11.3 gap. Recommendation: ship an injection corpus and a `secure-agents attack` command; it is also excellent marketing.
-5. **The dependency cap number.** §7.8 proposes five. Confirm or set a different number, because it needs to be in CI.
-6. **Whether the trifecta check fails construction or warns loudly.** Recommendation: fails. A warning in a log nobody reads is not a control, and failing at construction is what makes this the SDK people talk about.
+1. **Language and runtime — resolved.** Python first. A typed Rust core can be evaluated later without changing the policy semantics.
+2. **Sequential vs concurrent tool execution — resolved.** Calls are synchronous and sequential by default; concurrency remains open because of TOCTOU and audit-order concerns.
+3. **`plan_then_execute` as a construct or an example — open.** Recommendation: example first.
+4. **Adversarial testing surface — partial.** A regression corpus runs in CI; a larger corpus and a `secure-agents attack` command remain open.
+5. **The dependency cap — resolved for the current core.** Zero runtime dependencies is enforced in CI. The proposed cap of five for future additions remains a design decision.
+6. **Whether the trifecta check fails construction or warns loudly — resolved.** It fails construction, and duplicate tool names are also rejected.
 
 ---
 

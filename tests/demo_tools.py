@@ -77,6 +77,12 @@ def whoami(secrets: dict) -> str:
 
 
 @tool(effects="read")
+def large_structured() -> list[str]:
+    """Return a structured result larger than the context limit."""
+    return ["A" * 300_000]
+
+
+@tool(effects="read")
 def not_json() -> object:
     """Return something that cannot be serialized."""
     return object()

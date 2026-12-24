@@ -8,9 +8,10 @@ of which is about stopping the model:
   run continues without that step, which is the right failure mode for a
   cron job: the agent still does the nine things that were fine.
 * **A record that survives the agent.** ``JsonlAudit`` hash-chains its
-  entries, so a line that was edited or removed afterwards is detectable.
-  That is tamper evidence, not tamper proofing. It is worth having because
-  the question after an incident is never "what did the model say", it is
+  entries, so an edited line or interior deletion is detectable. An externally
+  stored head also detects suffix truncation. That is tamper evidence, not
+  tamper proofing. It is worth having because the question after an incident
+  is never "what did the model say", it is
   "what did it actually do, and who said yes".
 
 The agent's own credentials should not be able to write to wherever this log
@@ -110,13 +111,14 @@ def main() -> int:
     print("\n=== the audit trail ===")
     lines = AUDIT_PATH.read_text(encoding="utf-8").splitlines()
     print(f"  {len(lines)} events in {AUDIT_PATH.name}")
-    intact, bad_line = verify_chain(AUDIT_PATH)
+    expected_head = JsonlAudit(AUDIT_PATH).head
+    intact, bad_line = verify_chain(AUDIT_PATH, expected_head=expected_head)
     print(f"  chain intact: {intact}")
 
     # Now quietly remove the evidence of the approval, the way someone would.
     kept = [ln for ln in lines if '"approval.resolved"' not in ln]
     AUDIT_PATH.write_text("\n".join(kept) + "\n", encoding="utf-8")
-    intact, bad_line = verify_chain(AUDIT_PATH)
+    intact, bad_line = verify_chain(AUDIT_PATH, expected_head=expected_head)
     print(f"  after deleting the approval records, intact: {intact} (bad line: {bad_line})")
     return 0
 

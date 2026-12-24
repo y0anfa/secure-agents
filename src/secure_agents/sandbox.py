@@ -22,6 +22,7 @@ policy layer is doing the work.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import multiprocessing
 import os
@@ -105,6 +106,9 @@ class Egress:
         if not host:
             return False
         host = host.lower()
+        candidate_ip = _ip_address(host)
+        if candidate_ip is not None:
+            return any(_ip_address(allowed) == candidate_ip for allowed in self.allowed_hosts)
         return any(
             host == allowed or (allowed.startswith(".") and host.endswith(allowed))
             for allowed in self.allowed_hosts
@@ -147,7 +151,8 @@ class InProcess:
     file descriptors, environment and network.
 
     Named explicitly so that ``sandbox=InProcess()`` reads as a decision in a
-    code review rather than as a default nobody chose.
+    code review rather than as a default nobody chose. It enforces neither
+    isolation nor the tool's wall-clock ``timeout_s``.
     """
 
     def execute(self, tool: Tool, args: dict[str, Any], secrets: dict[str, str]) -> Any:
@@ -323,10 +328,25 @@ def _minimal_env() -> dict[str, str]:
     return {k: os.environ[k] for k in keep if k in os.environ}
 
 
+def _cap_text(text: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= _RESULT_LIMIT:
+        return text
+    marker = f"\n[truncated: {len(encoded)} bytes total; limit {_RESULT_LIMIT} bytes]"
+    prefix = encoded[: _RESULT_LIMIT - len(marker.encode("utf-8"))]
+    return prefix.decode("utf-8", "ignore") + marker
+
+
 def _cap(result: Any) -> Any:
-    if isinstance(result, str) and len(result) > _RESULT_LIMIT:
-        return result[:_RESULT_LIMIT] + f"\n[truncated: {len(result)} bytes total]"
-    return result
+    if isinstance(result, str):
+        return _cap_text(result)
+    try:
+        payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, OverflowError):
+        return result
+    if len(payload) <= _RESULT_LIMIT:
+        return result
+    return _cap_text(payload.decode("utf-8"))
 
 
 # --------------------------------------------------------------------------
@@ -437,6 +457,41 @@ def _set(which: int, limit: int) -> bool:  # pragma: no cover - child only
     return resource.getrlimit(which)[0] == ceiling
 
 
+def _ip_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def _explicitly_allowed_ip(egress: Egress, value: str) -> bool:
+    candidate = _ip_address(value)
+    return candidate is not None and any(
+        _ip_address(allowed) == candidate for allowed in egress.allowed_hosts
+    )
+
+
+def _is_public_ip(value: str) -> bool:
+    address = _ip_address(value)
+    if address is None:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_global and not address.is_multicast and not address.is_unspecified
+
+
+def _resolved_ip_permitted(egress: Egress, value: str) -> bool:
+    return _explicitly_allowed_ip(egress, value) or _is_public_ip(value)
+
+
+def _endpoint(host: str, port: object) -> tuple[str, object]:
+    try:
+        normalized_port: object = int(str(port))
+    except (TypeError, ValueError):
+        normalized_port = port
+    return host, normalized_port
+
+
 def _install_egress_guard(egress: Egress) -> None:  # pragma: no cover - child only
     """Block outbound connections to hosts the policy does not allow.
 
@@ -449,7 +504,7 @@ def _install_egress_guard(egress: Egress) -> None:  # pragma: no cover - child o
 
     import socket
 
-    resolved_ips: set[str] = set()
+    resolved_endpoints: set[tuple[str, object]] = set()
     real_getaddrinfo = socket.getaddrinfo
     real_connect = socket.socket.connect
 
@@ -457,18 +512,35 @@ def _install_egress_guard(egress: Egress) -> None:  # pragma: no cover - child o
         if not egress.permits(host):
             raise EgressDenied(f"egress to {host!r} is not allowed ({egress.describe()})")
         infos = real_getaddrinfo(host, port, *args, **kwargs)
+        endpoints = set()
         for info in infos:
             address = info[4]
-            if address:
-                resolved_ips.add(str(address[0]))
+            if not address:
+                continue
+            ip = str(address[0])
+            if not _resolved_ip_permitted(egress, ip):
+                raise EgressDenied(f"egress to {host!r} resolved to non-public address {ip!r}")
+            endpoints.add(_endpoint(ip, address[1]))
+        resolved_endpoints.update(endpoints)
         return infos
 
     def guarded_connect(self, address):
-        if isinstance(address, tuple) and address:
-            host = str(address[0])
-            if host not in resolved_ips and not egress.permits(host):
-                raise EgressDenied(f"egress to {host!r} is not allowed ({egress.describe()})")
-        return real_connect(self, address)
+        if not isinstance(address, tuple) or not address:
+            return real_connect(self, address)
+        host = str(address[0])
+        endpoint = _endpoint(host, address[1])
+        if endpoint in resolved_endpoints:
+            return real_connect(self, address)
+        if _ip_address(host) is not None:
+            if egress.permits(host) and _explicitly_allowed_ip(egress, host):
+                return real_connect(self, address)
+            raise EgressDenied(f"egress to {host!r} is not allowed ({egress.describe()})")
+        if not egress.permits(host):
+            raise EgressDenied(f"egress to {host!r} is not allowed ({egress.describe()})")
+        infos = guarded_getaddrinfo(host, address[1])
+        if not infos:
+            raise EgressDenied(f"egress to {host!r} returned no addresses")
+        return real_connect(self, infos[0][4])
 
     socket.getaddrinfo = guarded_getaddrinfo
     socket.socket.connect = guarded_connect  # type: ignore[method-assign]

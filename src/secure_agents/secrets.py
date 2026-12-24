@@ -3,9 +3,10 @@
 Two separate problems, two mechanisms:
 
 1. A secret must not reach the model's context on the way *in*. A
-   :class:`Secret` is a handle. It is resolved to a value inside the sandbox,
-   at call time, and passed to the tool out of band. It never appears in a
-   prompt, a tool schema, or an argument.
+   :class:`Secret` is a handle. The trusted agent parent resolves it after
+   policy and approval, immediately before ``sandbox.execute``, and passes it
+   to the tool out of band. It never appears in a prompt, tool schema, or
+   model-authored argument.
 2. A secret must not reach the model's context on the way *out*. Tools return
    text, and text has a habit of containing the token that was just used.
    :class:`Redactor` scrubs known secret values from tool results before they

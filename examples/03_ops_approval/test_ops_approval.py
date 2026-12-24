@@ -64,3 +64,15 @@ def test_deleting_a_line_from_the_log_is_detectable(tmp_path):
     intact, bad_line = verify_chain(path)
     assert intact is False
     assert bad_line is not None
+
+
+def test_deleting_a_suffix_requires_the_external_head(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    audit = JsonlAudit(path)
+    run(lambda call, verdict: True, audit=audit)
+    head = audit.head
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+
+    assert verify_chain(path) == (True, None)
+    assert verify_chain(path, expected_head=head) == (False, len(lines))

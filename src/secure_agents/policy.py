@@ -227,7 +227,7 @@ class Policy:
                 return Verdict(
                     Decision.DENY,
                     f"policy evaluation failed in rule {rule.name or rule.tools!r}: "
-                    f"{type(exc).__name__}: {exc}",
+                    f"{type(exc).__name__}",
                     rule=rule.name or None,
                 )
             if matched:

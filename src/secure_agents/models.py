@@ -115,6 +115,12 @@ class ScriptedModel:
 # --------------------------------------------------------------------------
 
 
+def _dump_json(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return value
+
+
 class AnthropicModel:
     """The Claude Messages API, wired to the agent loop.
 
@@ -219,13 +225,11 @@ class AnthropicModel:
                 uses.append(ToolUse(id=block.id, name=block.name, args=dict(block.input)))
 
         usage = getattr(response, "usage", None)
-        usage_dict = None
-        if usage is not None and hasattr(usage, "model_dump"):
-            usage_dict = usage.model_dump()
+        usage_dict = _dump_json(usage) if usage is not None else None
         return ModelResponse(
             text="".join(text_parts),
             tool_uses=tuple(uses),
             stop_reason=response.stop_reason,
-            content_blocks=response.content,
+            content_blocks=[_dump_json(block) for block in response.content],
             usage=usage_dict,
         )
