@@ -1,14 +1,15 @@
 import os
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import demo_tools
 import pytest
-from demo_tools import echo, explode, fetch, hog, not_json, peek_env, slow, whoami
+from demo_tools import echo, explode, fetch, hog, large_structured, not_json, peek_env, slow, whoami
 
 from secure_agents import InProcess, SandboxError, Subprocess, ToolError
-from secure_agents.sandbox import Egress, EgressDenied, unenforced_limits
+from secure_agents.sandbox import Egress, EgressDenied, _install_egress_guard, unenforced_limits
 from secure_agents.tools import Tool
 
 
@@ -131,6 +132,13 @@ def test_a_result_that_is_not_json_is_an_error_not_a_pickle(box):
         box.execute(not_json, {}, {})
 
 
+def test_a_structured_subprocess_result_is_capped_before_return(box):
+    result = box.execute(large_structured, {}, {})
+    assert isinstance(result, str)
+    assert len(result.encode("utf-8")) <= 256 * 1024
+    assert "truncated" in result
+
+
 def test_secrets_reach_the_tool_without_passing_through_the_model(box):
     result = box.execute(whoami, {}, {"DEMO_TOKEN": "sekret-value-123"})
     assert result == "authenticated with sekret-value-123"
@@ -149,6 +157,24 @@ def test_fork_allows_tools_defined_in_main():
 
 
 # -- egress ----------------------------------------------------------------
+
+
+def _install_fake_egress(monkeypatch, egress, responses):
+    connections = []
+    remaining = iter(responses)
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        addresses = next(remaining, responses[-1])
+        family = socket.AF_INET6 if ":" in addresses[0] else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (address, port)) for address in addresses]
+
+    def fake_connect(self, address):
+        connections.append(address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", fake_connect)
+    _install_egress_guard(egress)
+    return connections
 
 
 def test_egress_is_denied_by_default(box):
@@ -195,3 +221,93 @@ def test_subdomain_wildcards():
     assert egress.permits("api.example.com")
     assert not egress.permits("example.com.evil.net")
     assert not egress.permits(None)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "192.0.2.1",
+        "::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+    ],
+)
+def test_egress_rejects_non_public_dns_answers(monkeypatch, address):
+    _install_fake_egress(monkeypatch, Egress.allow("allowed.example"), [[address]])
+
+    with pytest.raises(EgressDenied, match="non-public address"):
+        socket.getaddrinfo("allowed.example", 443)
+
+
+def test_egress_rejects_a_dns_answer_that_rebinds_to_loopback(monkeypatch):
+    _install_fake_egress(
+        monkeypatch,
+        Egress.allow("allowed.example"),
+        [["93.184.216.34"], ["127.0.0.1"]],
+    )
+    socket.getaddrinfo("allowed.example", 443)
+
+    with pytest.raises(EgressDenied, match="non-public address"):
+        socket.getaddrinfo("allowed.example", 443)
+
+
+def test_egress_pins_resolved_addresses_to_their_port(monkeypatch):
+    connections = _install_fake_egress(
+        monkeypatch, Egress.allow("allowed.example"), [["93.184.216.34"]]
+    )
+    socket.getaddrinfo("allowed.example", 443)
+    sock = socket.socket()
+    try:
+        with pytest.raises(EgressDenied):
+            sock.connect(("93.184.216.34", 80))
+        sock.connect(("93.184.216.34", 443))
+    finally:
+        sock.close()
+
+    assert connections == [("93.184.216.34", 443)]
+
+
+def test_egress_resolves_and_pins_direct_hostname_connections(monkeypatch):
+    connections = _install_fake_egress(
+        monkeypatch, Egress.allow("allowed.example"), [["93.184.216.34"]]
+    )
+    sock = socket.socket()
+    try:
+        sock.connect(("allowed.example", 443))
+    finally:
+        sock.close()
+
+    assert connections == [("93.184.216.34", 443)]
+
+
+def test_egress_rechecks_redirect_hosts():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        box = Subprocess(timeout_s=10, egress=Egress.allow("127.0.0.1"))
+        with pytest.raises(EgressDenied):
+            box.execute(fetch, {"url": f"http://127.0.0.1:{port}/redirect"}, {})
+    finally:
+        server.shutdown()

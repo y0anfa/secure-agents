@@ -12,9 +12,11 @@ here.
 ### Added
 
 - A `Publish` workflow that releases to PyPI with Trusted Publishing, so there
-  is no long-lived API token in this repository. It runs only when a GitHub
-  release is published, and refuses to build if the tag and the version in
-  `pyproject.toml` disagree.
+  is no long-lived API token in this repository. Production uploads require a
+  published GitHub release; manual dispatch is limited to TestPyPI. The
+  workflow refuses to build if the tag and `pyproject.toml` version disagree.
+- A hashed, locked test and release toolchain. Publish reruns tests and linters
+  and builds without dependency isolation before any upload.
 - A CycloneDX SBOM and a GitHub build provenance attestation, produced by that
   workflow and attached to the release. The SBOM is generated from a clean
   environment holding only the built wheel, so for the core it is empty, which
@@ -29,6 +31,33 @@ here.
 - Packaging metadata now uses a PEP 639 license expression (`Apache-2.0`) and
   ships `LICENSE` in the wheel. The deprecated `License ::` classifier is gone,
   because PyPI rejects metadata that carries both.
+- Tool results are capped at 256 KiB of UTF-8 after serialization, including
+  structured results and custom sandbox backends.
+- `Literal` values must have one shared type. Optional parameters need a
+  default so omission can represent `None`; explicit `null` is not coerced.
+- Timeout documentation now distinguishes hard `Subprocess` limits from the
+  cooperative agent deadline and unenforced `InProcess` timeouts.
+- Secret-resolution documentation now matches the implementation: the trusted
+  parent resolves values after approval and passes them to the sandbox.
+- The threat model records which mechanisms are implemented, partial or only
+  proposed.
+
+### Fixed
+
+- CI now passes each matrix version to `setup-python` after checkout, and a
+  pinned `actionlint` job validates the workflows.
+- Anthropic response blocks and usage are serialized before entering the
+  conversation, with fake-client contract tests covering the provider path.
+- Duplicate tool names are rejected instead of silently overwriting a tool.
+
+### Security
+
+- Egress now rejects non-public DNS answers unless the IP was explicitly
+  granted, pins validated IP/port pairs, and rechecks redirect hosts.
+- Audit argument values are hashed, tool errors are redacted before every
+  sink, and secret-provider exception messages are discarded.
+- `JsonlAudit.head` plus `verify_chain(..., expected_head=...)` detects suffix
+  truncation when the head is stored externally.
 
 ### Notes
 
@@ -51,8 +80,8 @@ First release. The API will change; the version number is meant literally.
   `ask` once the context is tainted
 - `Subprocess` sandbox with resource limits, a minimal environment and an
   egress allowlist; `InProcess` for a first run
-- `Secret` handles resolved inside the sandbox, and redaction of known secret
-  values from tool results
+- `Secret` handles resolved by the trusted parent after approval, and
+  redaction of known secret values from tool results
 - `JsonlAudit` with a SHA-256 hash chain and `verify_chain`
 - `ScriptedModel`, so the whole loop including policy is testable without a
   network call

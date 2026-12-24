@@ -102,18 +102,23 @@ the assertions are the security claims their READMEs make. If you change
 behaviour an example depends on, update the example and its README in the
 same PR.
 
-`examples/quickstart.py` is the code in the root README. If you change one,
-change the other, and paste the real output rather than a description of it.
+`examples/quickstart.py` is the runnable counterpart of the root README. The
+README may elide provider and fixture plumbing; keep their behavior and output
+in sync, and paste real output rather than a description of it.
 
 ## Before you open a PR
 
 ```
+actionlint
 ruff check .
 ruff format --check .
 mypy
 pytest
 pytest examples
 ```
+
+The CI workflow pins `actionlint` v1.7.9. Install that version locally to run
+the same workflow checks before opening a PR.
 
 Commits explain why, not what; the diff covers what. No generated files by
 hand: regenerate with the tooling.

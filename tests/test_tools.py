@@ -28,6 +28,29 @@ def test_schema_is_derived_from_signature_and_docstring():
     assert schema["additionalProperties"] is False
 
 
+def test_boolean_literals_use_a_boolean_schema():
+    @tool
+    def choose(value: Literal[True, False]) -> str:
+        """Choose a boolean."""
+        return str(value)
+
+    assert choose.spec.input_schema["properties"]["value"] == {
+        "type": "boolean",
+        "enum": [True, False],
+    }
+    validate_args(choose.spec.input_schema, {"value": True})
+    validate_args(choose.spec.input_schema, {"value": False})
+
+
+def test_mixed_literal_types_are_rejected():
+    with pytest.raises(SchemaError, match="one shared type"):
+
+        @tool
+        def choose(value: Literal["one", 1]) -> str:
+            """Choose a value."""
+            return str(value)
+
+
 def test_optional_is_expressed_by_omission_not_by_a_nullable_type():
     @tool
     def maybe(name: str | None = None) -> str:
@@ -36,6 +59,25 @@ def test_optional_is_expressed_by_omission_not_by_a_nullable_type():
 
     assert maybe.spec.input_schema["properties"]["name"] == {"type": "string"}
     assert maybe.spec.input_schema["required"] == []
+
+
+def test_optional_without_a_default_is_rejected():
+    with pytest.raises(SchemaError, match="Optional but has no default"):
+
+        @tool
+        def maybe(name: str | None) -> str:
+            """Takes an optional name without a default."""
+            return name or ""
+
+
+def test_optional_null_is_rejected_rather_than_coerced():
+    @tool
+    def maybe(name: str | None = None) -> str:
+        """Takes an optional name."""
+        return name or ""
+
+    with pytest.raises(SchemaError, match="should be string"):
+        validate_args(maybe.spec.input_schema, {"name": None})
 
 
 def test_secrets_parameter_is_not_in_the_model_facing_schema():

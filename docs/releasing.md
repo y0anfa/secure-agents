@@ -1,9 +1,9 @@
 # Releasing
 
 A release of secure-agents is one human action: tag a commit, write the notes,
-press publish. `.github/workflows/publish.yml` does the rest, and it will not
-run any other way. There is no publish-on-merge, and there is no PyPI API token
-in this repository.
+press publish. `.github/workflows/publish.yml` does the rest. There is no
+publish-on-merge, manual dispatch is limited to TestPyPI, and there is no PyPI
+API token in this repository.
 
 ## Why there is no token
 
@@ -53,11 +53,32 @@ workflow cannot enforce it on itself.
 
 ## Rehearsal
 
-Run the `Publish` workflow manually from the Actions tab with the default
-`testpypi` target. It builds, checks, and uploads to TestPyPI. A Trusted
-Publishing setup that is wrong fails at the upload step, and finding that out
-on the real index means burning a version number, because PyPI does not allow
-a version to be reused even after it is deleted.
+Run the `Publish` workflow manually from the Actions tab. Manual dispatch only
+uploads to TestPyPI. It runs the tests and linters, builds, checks, and uploads
+the release. A Trusted Publishing setup that is wrong fails at the upload step,
+and finding that out on the real index means burning a version number, because
+PyPI does not allow a version to be reused even after it is deleted.
+
+## Locked toolchain
+
+Publish installs `.github/release-requirements.txt` with
+`pip install --require-hashes`, then builds with `--no-isolation`. This covers
+the test tools, Hatchling, Build, Twine and CycloneDX, including transitive
+dependencies. The lock targets Python 3.12 on x86-64 Linux, matching the
+publish job.
+
+After changing `.github/release-requirements.in`, regenerate rather than
+hand-editing the lock:
+
+```bash
+uv pip compile .github/release-requirements.in \
+  --output-file .github/release-requirements.txt \
+  --generate-hashes \
+  --python-version 3.12 \
+  --python-platform x86_64-manylinux2014
+```
+
+Review the resulting version and hash diff in the same PR as the input change.
 
 ## Cutting a release
 

@@ -69,3 +69,24 @@ def test_a_reopened_log_continues_the_chain(tmp_path):
     JsonlAudit(path).record(Event("a"))
     JsonlAudit(path).record(Event("b"))
     assert verify_chain(path) == (True, None)
+
+
+def test_an_expected_head_detects_suffix_truncation(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    audit = JsonlAudit(path)
+    for i in range(3):
+        audit.record(Event("call.requested", {"n": i}))
+    head = audit.head
+
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join(lines[:-1]) + "\n")
+
+    assert verify_chain(path) == (True, None)
+    assert verify_chain(path, expected_head=head) == (False, 3)
+
+
+def test_an_expected_head_accepts_an_intact_chain(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    audit = JsonlAudit(path)
+    audit.record(Event("a"))
+    assert verify_chain(path, expected_head=audit.head) == (True, None)

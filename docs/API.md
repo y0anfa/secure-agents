@@ -15,13 +15,16 @@ and the docstring; the docstring is required, because the model needs it.
 |---|---|
 | `name` | override the tool name the model sees. Defaults to the function name. |
 | `effects` | one or more of `read`, `write`, `network`, `exec`, `send`. A closed vocabulary: policy is only useful if the words mean the same thing across tool modules. |
-| `secrets` | names resolved inside the sandbox and passed as a `secrets` dict. Excluded from the model-facing schema. |
-| `timeout_s` | per-call wall clock. The sandbox's own limit wins if it is lower. |
+| `secrets` | names resolved by the trusted parent after approval and passed as a `secrets` dict. Excluded from the model-facing schema. |
+| `timeout_s` | per-call wall clock enforced by `Subprocess`; the sandbox's lower limit wins. `InProcess` cannot interrupt a tool and does not enforce it. |
 | `exposure` | one or more of `private`, `untrusted`, `external`. The lethal-trifecta legs. `external` is added automatically when `effects` contains `send` or `network`. |
 
 Supported parameter types: `str`, `int`, `float`, `bool`, `Literal[...]`,
-`Optional[X]`, `list[X]`, `dict`. `*args` and `**kwargs` are rejected: a tool
-needs an explicit signature for the schema to be checkable.
+`Optional[X]`, `list[X]`, `dict`. Literal values must share one type (`str`,
+`int` or `bool`). An optional parameter must have a default so omission can
+represent `None`; explicit JSON `null` is rejected rather than coerced.
+`*args` and `**kwargs` are rejected: a tool needs an explicit signature for
+the schema to be checkable.
 
 `ToolSpec.effect_class` gives the threat model's four-value vocabulary:
 `Pure`, `Read`, `Write`, `External`.
@@ -92,8 +95,8 @@ Agent(*, model, tools, policy,
 ```
 
 Raises `ValueError` if the policy can ask but no approver was given, and
-`SecurityConfigError` if the tools and policy together complete the lethal
-trifecta. Both at construction.
+`SecurityConfigError` if tools have duplicate names or the tools and policy
+together complete the lethal trifecta. Both are checked at construction.
 
 `run(prompt) -> RunResult` with `.text`, `.steps`, `.calls`, `.denied`,
 `.provenance`, `.run_id`. Each `CallRecord` carries `.call`, `.verdict`,
@@ -104,7 +107,9 @@ so it can try something else. `on_deny="raise"` stops the run with
 `PolicyDenied` or `ApprovalDenied`.
 
 Budgets raise `BudgetExceeded`. `max_tool_calls` is checked before the calls in
-a step run, not after.
+a step run, not after. `deadline_s` is cooperative: it is checked between model
+and tool calls and cannot interrupt a blocked call. Configure the model
+client's timeout and use `Subprocess` for hard per-tool wall-clock limits.
 
 ### Approvers
 
@@ -123,7 +128,16 @@ Subprocess(*, timeout_s=30.0, memory_mb=512, cpu_s=10, max_write_mb=64,
 ```
 
 `Egress.deny_all()`, `Egress.allow("host", ".wildcard.host")`,
-`Egress.unrestricted()`.
+`Egress.unrestricted()`. Allowed hostnames must resolve to public IPs. Private,
+loopback, link-local, CGNAT, unique-local and other non-public destinations
+need an explicit IP grant such as `Egress.allow("127.0.0.1")`. Resolution is
+pinned to the validated IP and port, direct hostname connections are resolved
+once by the guard, and redirect hosts are checked again.
+
+Tool results are capped at 256 KiB of UTF-8 after serialization. Larger
+strings are truncated without splitting a code point; larger structured
+results become truncated JSON text. The cap applies in both sandbox backends
+and again at the agent boundary for custom backends.
 
 `spawn` re-imports the calling module, so tools must live in an importable
 module and a script that runs an agent needs
@@ -187,12 +201,26 @@ Secret("X", provider=my_lookup)   # anything callable taking a name
 secret.reveal()                   # the value; str(secret) raises
 ```
 
+After policy and approval, the trusted agent parent resolves declared values
+and passes them out-of-band to `sandbox.execute`; resolution does not happen
+inside the child. Provider exception messages are discarded so they cannot
+leak credentials. Known values are redacted from results, errors and audit
+events, subject to the best-effort limits in [limits](limits.md).
+
 ## Audit
 
 ```python
 NullAudit()  MemoryAudit()  JsonlAudit(path, fsync=False)
-verify_chain(path) -> (ok, first_bad_line)
+verify_chain(path, expected_head=None) -> (ok, first_bad_line)
 ```
+
+Argument values are recorded as type, serialized byte count and SHA-256, not
+as raw values. Hashes of low-entropy values can still be guessed, so protect
+the log as sensitive data. Store `JsonlAudit.head` externally and pass it as
+`expected_head` to detect suffix truncation; without it, only edits and
+interior deletions are detectable. A head mismatch reports the line after the
+current end of the file. `fsync=True` is required when each pre-effect record
+must survive an OS crash.
 
 Event types are constants on `secure_agents.audit`: `run.started`,
 `model.turn`, `call.requested`, `call.invalid`, `policy.decision`,
@@ -214,10 +242,12 @@ ScriptedModel(script)   # ["final text"] or [[("tool", {...})], ...]
 def complete(self, *, system, messages, tools) -> ModelResponse: ...
 ```
 
-Messages are Anthropic-shaped dicts. `strict_tools` sends `strict: true` so
-tool arguments are guaranteed to validate against the schema. `fallbacks`
-turns on server-side refusal fallback; set it to `None` if you need the
-refusal surfaced as `ModelRefusal` rather than routed to another model.
+Messages are Anthropic-shaped dicts. Provider response blocks and usage are
+serialized with `model_dump(mode="json")` before entering the conversation.
+`strict_tools` sends `strict: true` so tool arguments are guaranteed to
+validate against the schema. `fallbacks` turns on server-side refusal
+fallback; set it to `None` if you need the refusal surfaced as `ModelRefusal`
+rather than routed to another model.
 
 The loop lives in `Agent`, not in the SDK's tool runner, because the policy
 check has to sit between "the model asked" and "the tool ran" and has to be

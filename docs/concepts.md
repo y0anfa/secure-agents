@@ -46,9 +46,10 @@ Rules match on tool name globs, on `effects`, and on argument predicates:
 `under`, `host_in`, `in_`, `equals`, `matches`, `max_len`, combined with
 `all_of`, `any_of`, `not_`.
 
-`Policy.from_dict` loads the same policy from TOML, YAML or JSON, so it can
-live in a reviewed config file instead of in code. `policy.describe()` prints
-it as readable lines for a log or a review.
+`Policy.from_dict` builds the same policy from a dictionary parsed from TOML,
+YAML or JSON, so it can live in a reviewed config file instead of in code.
+Parsing stays with the application and adds no dependency to the core.
+`policy.describe()` prints it as readable lines for a log or a review.
 
 ## Provenance
 
@@ -68,9 +69,9 @@ rule with `when_tainted=`, which is a line a reviewer will notice.
 
 Where the tool actually runs.
 
-`InProcess()` is the default and is no isolation at all. `Subprocess()` gives
-a fresh interpreter with resource limits, a minimal environment, and an
-egress allowlist:
+`InProcess()` is the default and provides neither isolation nor tool timeout
+enforcement. `Subprocess()` gives a fresh interpreter with resource limits, a
+minimal environment, hard per-call timeouts, and an egress allowlist:
 
 ```python
 sandbox = Subprocess(egress=Egress.allow("api.github.com"), memory_mb=256)
@@ -80,15 +81,26 @@ Under `spawn` the child inherits no memory, which is why tools have to live
 in an importable module rather than in your `__main__` script. That is a real
 constraint and the examples show it rather than working around it.
 
+An allowed hostname must resolve to public IP addresses. Private, loopback,
+link-local and other non-public addresses require an explicit IP grant such as
+`Egress.allow("127.0.0.1")`. Resolved addresses are pinned to their port and
+every redirect is checked again. Tool results are capped at 256 KiB of UTF-8
+after serialization; oversized structured results become truncated JSON text.
+The agent's `deadline_s` is cooperative and cannot interrupt a blocked model
+or in-process call.
+
 See [limits](limits.md) for what this containment is and is not.
 
 ## Audit
 
 Every policy decision, approval, call and result, including the refused ones.
 
-`MemoryAudit` for tests, `JsonlAudit(path)` for a hash-chained file where a
-deleted line is detectable with `verify_chain`, `NullAudit` (the default) so
-the SDK writes no files unless you ask it to.
+`MemoryAudit` for tests, `JsonlAudit(path)` for a hash-chained file where an
+edited line or interior deletion is detectable with `verify_chain`, and
+`NullAudit` (the default) so the SDK writes no files unless you ask it to.
+Store `JsonlAudit.head` outside the file and pass it as `expected_head` to
+detect suffix truncation. Argument values enter the audit as type, size and
+SHA-256 metadata rather than raw values.
 
 The events are stable strings: `policy.decision`, `call.denied`,
 `approval.resolved`, `call.completed`. They are meant to be shipped to
@@ -134,8 +146,8 @@ The loop, once per tool call the model asks for:
 arguments validated against the schema
   -> policy decides: allow, ask, deny
   -> (ask) a human answers
-  -> sandbox runs it, secrets resolved on the far side
-  -> result redacted, marked untrusted, fed back
+  -> secrets resolved by the trusted parent and passed to the sandbox
+  -> result capped, redacted, marked untrusted, fed back
   -> context is now tainted, and policy knows
 ```
 

@@ -9,10 +9,12 @@ needs in order to reason about it:
     caution already expressed about network tools instead of being allowed by
     an overlooked wildcard.
 ``secrets``
-    Which secrets the tool needs. They are resolved inside the sandbox and
-    passed as a ``secrets`` keyword argument, never through the model.
+    Which secrets the tool needs. The trusted parent resolves them after
+    policy and approval, then passes them as a ``secrets`` keyword argument,
+    never through the model.
 ``timeout_s``
-    How long it may run before the sandbox kills it.
+    Wall-clock limit enforced by ``Subprocess``. ``InProcess`` cannot interrupt
+    a running tool and does not enforce this limit.
 ``exposure``
     Which legs of the lethal trifecta this tool supplies: does it reach
     private data, does it return content an attacker may control, can it move
@@ -246,7 +248,13 @@ def build_schema(
             raise SchemaError(
                 f"parameter {param_name!r} of {func.__name__!r} has no type annotation"
             )
-        properties[param_name] = _schema_for(hints[param_name], func.__name__, param_name)
+        annotation = hints[param_name]
+        if _optional_inner(annotation) is not None and param.default is inspect.Parameter.empty:
+            raise SchemaError(
+                f"parameter {param_name!r} of tool {func.__name__!r} is Optional but has no "
+                "default; give it a default so omission can represent None"
+            )
+        properties[param_name] = _schema_for(annotation, func.__name__, param_name)
         if param_name in arg_docs:
             properties[param_name]["description"] = arg_docs[param_name]
         if param.default is inspect.Parameter.empty:
@@ -260,6 +268,17 @@ def build_schema(
     }
 
 
+def _optional_inner(annotation: Any) -> Any | None:
+    origin = get_origin(annotation)
+    if origin is not Union and origin is not types.UnionType:
+        return None
+    args = get_args(annotation)
+    non_none = [value for value in args if value is not type(None)]
+    if len(non_none) == 1 and len(non_none) != len(args):
+        return non_none[0]
+    return None
+
+
 def _schema_for(annotation: Any, tool_name: str, param_name: str) -> dict[str, Any]:
     if annotation in _SIMPLE:
         return {"type": _SIMPLE[annotation]}
@@ -268,21 +287,22 @@ def _schema_for(annotation: Any, tool_name: str, param_name: str) -> dict[str, A
     args = get_args(annotation)
 
     if origin is Literal:
-        if not all(isinstance(a, (str, int, bool)) for a in args):
-            raise SchemaError(f"{tool_name}.{param_name}: Literal values must be str/int/bool")
-        kind = "string" if isinstance(args[0], str) else "integer"
+        kinds = {type(value) for value in args}
+        if not args or len(kinds) != 1 or not kinds <= {str, int, bool}:
+            raise SchemaError(
+                f"{tool_name}.{param_name}: Literal values must have one shared type: "
+                "str, int or bool"
+            )
+        kind = {str: "string", int: "integer", bool: "boolean"}[kinds.pop()]
         return {"type": kind, "enum": list(args)}
 
-    # Both spellings of a union: typing.Optional[X] and the PEP 604 X | None.
+    optional = _optional_inner(annotation)
+    if optional is not None:
+        return _schema_for(optional, tool_name, param_name)
     if origin is Union or origin is types.UnionType:
-        non_none = [a for a in args if a is not type(None)]
-        if len(non_none) != 1:
-            raise SchemaError(
-                f"{tool_name}.{param_name}: only Optional[X] unions are supported, got {annotation}"
-            )
-        # Optional is expressed by omission (the parameter is not required),
-        # not by a nullable type: strict mode rejects union types.
-        return _schema_for(non_none[0], tool_name, param_name)
+        raise SchemaError(
+            f"{tool_name}.{param_name}: only Optional[X] unions are supported, got {annotation}"
+        )
 
     if origin in (list, tuple):
         item = args[0] if args else str

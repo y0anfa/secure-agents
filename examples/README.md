@@ -18,7 +18,8 @@ the point: the READMEs make security claims, and CI is what keeps them true.
 | [02_repo_assistant](02_repo_assistant/) | Argument predicates and the sandbox. Traversal, a symlink escape, and a shell allowlist. |
 | [03_ops_approval](03_ops_approval/) | Human approval on an irreversible call, and a tamper-evident audit trail. |
 
-`quickstart.py` is the code in the root README, kept here so CI runs it.
+`quickstart.py` is the runnable counterpart of the root README, kept here so
+CI runs it. The README may elide provider and fixture plumbing.
 
 ## Against the real model
 

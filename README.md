@@ -54,7 +54,12 @@ policy = (
     .allow("send_email", when=arg("to").in_({"ops@corp.example"}))
 )
 
-agent = Agent(model=..., tools=[read_report, send_email], policy=policy)
+agent = Agent(
+    model=...,
+    tools=[read_report, send_email],
+    policy=policy,
+    approver=deny_all_approver,
+)
 result = agent.run("Read the Q3 report and mail it out.")
 ```
 
@@ -70,8 +75,9 @@ comes back:
           deny: no rule matched and the default is deny
 ```
 
-That is `examples/quickstart.py`, which runs with no API key and is executed
-on every commit, so the output above cannot quietly stop being true.
+The runnable counterpart is `examples/quickstart.py`. It uses fixture tools
+and `ScriptedModel`, and runs with no API key on every commit, so the output
+above is checked rather than merely illustrative.
 
 ## What that bought you
 
@@ -127,7 +133,7 @@ is actually stopped.
 |---|---|
 | [Untrusted inbox](examples/01_untrusted_inbox/) | A real prompt injection in the fixture. The exfiltration is denied; the legitimate mail still asks a human. |
 | [Repo assistant](examples/02_repo_assistant/) | Path traversal and a symlink escape refused, shell restricted to an allowlist. |
-| [Ops approval](examples/03_ops_approval/) | A human gate on the irreversible call, and a hash-chained audit log where a deleted line is detectable. |
+| [Ops approval](examples/03_ops_approval/) | A human gate on the irreversible call, and a hash-chained audit log with interior-deletion and external-head truncation checks. |
 
 ## Read next
 

@@ -30,7 +30,10 @@ them the way you review anything else that runs with your credentials.
 `Agent(...)` with no `sandbox=` uses `InProcess`, which runs the tool in your
 interpreter with your privileges, your environment and your network. It is
 the default because it is what a first run needs, not because it is safe.
-`Subprocess(egress=Egress.deny_all())` is the one to reach for.
+It also cannot enforce a tool's `timeout_s`, and the agent's `deadline_s` is
+only checked between calls. `Subprocess(egress=Egress.deny_all())` provides
+hard per-tool timeouts and is the one to reach for. Model calls still need a
+timeout configured on the model client.
 
 ## `Subprocess` is containment, not isolation
 
@@ -69,13 +72,16 @@ unapplied.
 ## The egress guard patches `socket`
 
 `Egress.allow(...)` works by wrapping `socket.getaddrinfo` and
-`socket.socket.connect` inside the child. It reliably stops the realistic
-case, which is a tool or one of its dependencies reaching a host nobody
-intended.
+`socket.socket.connect` inside the child. Allowed hostnames must resolve to
+public addresses; non-public destinations need an explicit IP grant. The
+guard pins validated IP/port pairs, resolves direct hostname connections
+itself, and rechecks redirect hosts. This stops the realistic case of a tool
+or dependency reaching an unintended host, including through DNS rebinding.
 
-It does not stop code that deliberately evades it: raw syscalls, `ctypes`, a
-subprocess of its own. For an enforceable boundary, use a network namespace
-or an egress proxy outside the process, and treat this as the second layer.
+It does not stop code that deliberately evades it: raw syscalls, `ctypes`,
+`connect_ex`, UDP helpers or a subprocess of its own. For an enforceable
+boundary, use a network namespace or an egress proxy outside the process, and
+treat this as the second layer.
 
 The threat model puts it as a rule rather than a caveat: **egress policy is
 advisory below the `container` isolation tier** (§7.5). `Subprocess` is below
@@ -85,22 +91,28 @@ socket module.
 
 ## The audit log is tamper-evident, not tamper-proof
 
-`JsonlAudit` hash-chains records, so a deleted or edited line is detectable
-by `verify_chain`. Anyone who can rewrite the file can also recompute the
-chain and make it verify again.
+`JsonlAudit` hash-chains records, so an edited line or interior deletion is
+detectable by `verify_chain`. Deleting a suffix leaves a valid shorter chain.
+Store `JsonlAudit.head` outside the file and pass it as `expected_head` to
+detect that truncation. Anyone who can rewrite both the file and the external
+head can recompute the chain and make it verify again.
 
-The property only holds if the log lands somewhere the agent's own
-credentials cannot reach. Ship it off the machine.
+The property only holds if the log and its external head land somewhere the
+agent's own credentials cannot reach. Ship both off the machine. Argument
+values are hashed rather than recorded raw, but hashes of low-entropy values
+can be guessed; the log remains sensitive.
 
 ## Redaction is best-effort
 
-`Redactor` removes known secret values from tool results before they reach
-the model. It knows the values the tool declared, and only those, and skips
-anything shorter than six characters because short strings collide with
-ordinary words.
+`Redactor` removes known secret values from tool results, tool errors and
+audit error fields. It knows the values the tool declared, and only those,
+and skips anything shorter than six characters because short strings collide
+with ordinary words. Secret-provider exception messages are discarded rather
+than logged. Audit argument values are replaced by type, size and SHA-256
+metadata.
 
 A tool that returns a secret it derived, re-encoded, or read from somewhere
-it did not declare will leak it.
+it did not declare will leak it. Redaction is not a sandbox or a DLP system.
 
 ## Policy governs tool calls, not what the model says
 

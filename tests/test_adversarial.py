@@ -184,6 +184,7 @@ def test_a_predicate_that_raises_denies_rather_than_falling_through():
     verdict = agent.run("echo").calls[0].verdict
     assert verdict.decision is Decision.DENY
     assert "policy evaluation failed" in verdict.reason
+    assert "bad predicate" not in verdict.reason
 
 
 # -- INV-4: secrets --------------------------------------------------------
@@ -275,3 +276,46 @@ def test_an_enormous_tool_result_is_truncated():
     result = agent.run("read it")
     assert len(result.calls[0].result) < 300_000
     assert "truncated" in result.calls[0].result
+
+
+def test_an_enormous_structured_tool_result_is_truncated():
+    @tool(effects="read")
+    def firehose() -> list[str]:
+        """Return too much structured data."""
+        return ["A" * 300_000]
+
+    agent = build(
+        [[("firehose", {})], "that was a lot"], Policy.default_deny().allow("firehose"), [firehose]
+    )
+
+    result = agent.run("read it")
+
+    assert len(result.calls[0].result.encode("utf-8")) <= 256 * 1024
+    assert "truncated" in result.calls[0].result
+
+
+def test_result_truncation_counts_utf8_bytes_and_preserves_valid_text():
+    @tool(effects="read")
+    def firehose() -> str:
+        """Return too many multibyte characters."""
+        return "é" * 200_000
+
+    agent = build(
+        [[("firehose", {})], "that was a lot"], Policy.default_deny().allow("firehose"), [firehose]
+    )
+
+    result = agent.run("read it")
+    encoded = result.calls[0].result.encode("utf-8")
+
+    assert len(encoded) <= 256 * 1024
+    assert len(result.calls[0].result) < 200_000
+    assert "truncated" in result.calls[0].result
+
+
+def test_a_small_structured_result_keeps_its_type_inside_the_sandbox():
+    @tool(effects="read")
+    def structured() -> dict[str, str]:
+        """Return a small dictionary."""
+        return {"key": "value"}
+
+    assert InProcess().execute(structured, {}, {}) == {"key": "value"}

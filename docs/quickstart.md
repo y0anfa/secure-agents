@@ -122,5 +122,6 @@ in the fixture.
 
 - Use a real sandbox. The default runs tools in your process:
   `sandbox=Subprocess(egress=Egress.deny_all())`.
-- Turn on an audit log: `audit=JsonlAudit("audit.jsonl")`.
+- Turn on an audit log: `audit=JsonlAudit("audit.jsonl", fsync=True)`, and
+  store its `head` externally for truncation detection with `verify_chain`.
 - Read [what this does not protect against](limits.md).

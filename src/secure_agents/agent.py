@@ -6,8 +6,8 @@ One pass looks like this:
       -> arguments validated against the schema
       -> policy decides: allow, ask, deny
       -> (ask) a human answers
-      -> sandbox runs it, with secrets resolved on the far side
-      -> result redacted, marked untrusted, fed back
+      -> trusted parent resolves secrets, then sandbox runs the call
+      -> result capped and redacted, marked untrusted, fed back
       -> context is now tainted, and policy knows
 
 Everything in that list is a thing you can inspect, log and test. There is no
@@ -40,9 +40,10 @@ from .errors import (
 from .models import Model, ToolUse
 from .policy import Decision, Policy, ToolCall, Verdict
 from .provenance import Provenance, Source, Trust
-from .sandbox import InProcess, Sandbox
+from .sandbox import InProcess, Sandbox, _cap_text
 from .secrets import Redactor, Secret
 from .tools import Tool, validate_args
+from .trifecta import SecurityConfigError
 from .trifecta import check as check_trifecta
 
 Approver = Callable[[ToolCall, Verdict], bool]
@@ -132,7 +133,9 @@ class Agent:
         system: System prompt. Trusted content, unlike everything a tool returns.
         max_steps: Model turns per run.
         max_tool_calls: Tool calls per run.
-        deadline_s: Wall-clock budget for the whole run.
+        deadline_s: Cooperative wall-clock budget checked between model and
+            tool calls. It cannot interrupt a blocked call; model client
+            timeouts and ``Subprocess`` tool timeouts provide hard limits.
         on_deny: ``"report"`` tells the model; ``"raise"`` stops the run.
         acknowledge_exfiltration_risk: Why this agent may hold all three legs
             of the lethal trifecta anyway. Construction fails without it; the
@@ -162,7 +165,11 @@ class Agent:
         acknowledge_exfiltration_risk: str | None = None,
     ) -> None:
         self.model = model
-        self.tools = {t.name: t for t in tools}
+        self.tools: dict[str, Tool] = {}
+        for tool in tools:
+            if tool.name in self.tools:
+                raise SecurityConfigError(f"duplicate tool name {tool.name!r}")
+            self.tools[tool.name] = tool
         self.policy = policy
         self.sandbox = sandbox or InProcess()
         self.audit = audit if audit is not None else NullAudit()
@@ -285,7 +292,7 @@ class Agent:
             step=step,
             call_id=call.id,
             tool=call.name,
-            args=call.args,
+            args=audit_events.protect_args(call.args),
             tainted=provenance.tainted,
         )
 
@@ -383,15 +390,16 @@ class Agent:
             try:
                 value = secret.reveal()
             except Exception as exc:
-                record.error = str(exc)
+                error = f"could not resolve secret {name!r}: {type(exc).__name__}"
+                record.error = error
                 self._record(
                     audit_events.CALL_FAILED,
                     run_id=run_id,
                     call_id=call.id,
                     tool=call.name,
-                    error=str(exc),
+                    error=error,
                 )
-                return record, _error_block(call.id, f"Configuration error: {exc}"), None
+                return record, _error_block(call.id, f"Configuration error: {error}"), None
             secrets[name] = value
             redactor.register(name, value)
 
@@ -399,20 +407,21 @@ class Agent:
         try:
             result = self.sandbox.execute(tool, call.args, secrets)
         except (ToolError, SandboxError) as exc:
-            record.error = str(exc)
+            error = _cap_text(redactor.redact(str(exc)))
+            record.error = error
             record.duration_s = time.monotonic() - started
             self._record(
                 audit_events.CALL_FAILED,
                 run_id=run_id,
                 call_id=call.id,
                 tool=call.name,
-                error=str(exc),
+                error=error,
                 duration_s=round(record.duration_s, 4),
             )
-            return record, _error_block(call.id, redactor.redact(str(exc))), None
+            return record, _error_block(call.id, error), None
 
         record.duration_s = time.monotonic() - started
-        text = redactor.redact(_as_text(result))
+        text = _cap_text(redactor.redact(_as_text(result)))
         record.result = text
         self._record(
             audit_events.CALL_COMPLETED,
@@ -420,7 +429,7 @@ class Agent:
             call_id=call.id,
             tool=call.name,
             duration_s=round(record.duration_s, 4),
-            result_bytes=len(text),
+            result_bytes=len(text.encode("utf-8")),
         )
         # Whatever a tool returns, the agent read it rather than was told it.
         # From here on the context is tainted and policy knows.
@@ -466,10 +475,11 @@ def _error_block(call_id: str, message: str) -> dict[str, Any]:
 
 def _as_text(result: Any) -> str:
     if isinstance(result, str):
-        return result
+        return _cap_text(result)
     import json
 
     try:
-        return json.dumps(result)
-    except (TypeError, ValueError):
-        return repr(result)
+        text = json.dumps(result, ensure_ascii=False)
+    except (TypeError, ValueError, OverflowError):
+        text = repr(result)
+    return _cap_text(text)
